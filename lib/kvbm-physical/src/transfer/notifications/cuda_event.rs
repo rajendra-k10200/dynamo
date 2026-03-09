@@ -44,7 +44,7 @@ mod tests {
     async fn test_cuda_event_delayed_notification() {
         let agent = NixlAgent::new("test_agent").unwrap();
         let manager = TransferManager::builder()
-            .cuda_device_id(0)
+            .cuda_device_id(Some(0))
             .nixl_agent(agent)
             .build()
             .unwrap();
