@@ -15,9 +15,9 @@ fn is_inhibited(err: &(dyn std::error::Error + 'static)) -> bool {
     match_error_chain(err, INHIBITED, &[])
 }
 use crate::{
-    component::{Client, Endpoint},
+    component::{Client, Endpoint, LeastLoadedState, get_or_create_least_loaded_state},
     dynamo_nvtx_range,
-    engine::{AsyncEngine, Data},
+    engine::{AsyncEngine, AsyncEngineContext, Data},
     metrics::frontend_perf::STAGE_DURATION_SECONDS,
     pipeline::{
         AddressedPushRouter, AddressedRequest, Error, ManyOut, SingleIn,
@@ -27,15 +27,17 @@ use crate::{
     traits::DistributedRuntimeProvider,
 };
 use async_trait::async_trait;
+use futures::Stream;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::{
-    future::Future,
     marker::PhantomData,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    task::Poll,
     time::Instant,
 };
 use tokio_stream::StreamExt;
@@ -85,6 +87,9 @@ where
     /// where transient failures are expected.
     fault_detection_enabled: bool,
 
+    /// Shared least-loaded routing state (None when not using least-loaded mode).
+    least_loaded_state: Option<Arc<LeastLoadedState>>,
+
     /// An internal Rust type. This says that PushRouter is generic over the T and U types,
     /// which are the input and output types of it's `generate` function. It allows the
     /// compiler to specialize us at compile time.
@@ -98,6 +103,7 @@ pub enum RouterMode {
     Random,
     KV,
     Direct,
+    LeastLoaded,
 }
 
 impl RouterMode {
@@ -145,13 +151,20 @@ where
     ) -> anyhow::Result<Self> {
         let addressed = addressed_router(&client.endpoint).await?;
 
+        let least_loaded_state = if router_mode == RouterMode::LeastLoaded {
+            Some(get_or_create_least_loaded_state(&client.endpoint).await)
+        } else {
+            None
+        };
+
         Ok(PushRouter {
-            client: client.clone(),
+            client,
             addressed,
             router_mode,
             round_robin_counter: Arc::new(AtomicU64::new(0)),
             busy_threshold: None,
             fault_detection_enabled: false,
+            least_loaded_state,
             _phantom: PhantomData,
         })
     }
@@ -170,13 +183,20 @@ where
             monitor.start_monitoring().await?;
         }
 
+        let least_loaded_state = if router_mode == RouterMode::LeastLoaded {
+            Some(get_or_create_least_loaded_state(&client.endpoint).await)
+        } else {
+            None
+        };
+
         let router = PushRouter {
-            client: client.clone(),
+            client,
             addressed,
             router_mode,
             round_robin_counter: Arc::new(AtomicU64::new(0)),
             busy_threshold,
             fault_detection_enabled: true,
+            least_loaded_state,
             _phantom: PhantomData,
         };
 
@@ -250,10 +270,49 @@ where
             .await
     }
 
+    /// Issue a request to the instance with the fewest active connections.
+    pub async fn least_loaded(&self, request: SingleIn<T>) -> anyhow::Result<ManyOut<U>> {
+        let state = self.least_loaded_state.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "least-loaded state not initialized for endpoint {}",
+                self.client.endpoint.id()
+            )
+        })?;
+        let instance_ids = self.client.instance_ids_avail();
+        let instance_id = state.select_and_increment(&instance_ids).ok_or_else(|| {
+            anyhow::anyhow!(
+                "no instances found for endpoint {}",
+                self.client.endpoint.id()
+            )
+        })?;
+        tracing::trace!(
+            "least loaded router selected {instance_id} (connections: {})",
+            state.connection_count(instance_id)
+        );
+
+        match self
+            .generate_with_fault_detection(instance_id, request)
+            .await
+        {
+            Ok(stream) => {
+                let engine_ctx = stream.context();
+                let counted = ConnectionCountedStream {
+                    inner: stream,
+                    state: state.clone(),
+                    instance_id,
+                };
+                Ok(ResponseStream::new(Box::pin(counted), engine_ctx))
+            }
+            Err(e) => {
+                state.decrement(instance_id);
+                Err(e)
+            }
+        }
+    }
+
     /// Select the next worker according to the routing mode.
     /// Increments round-robin counter if applicable.
-    /// Returns None for Direct mode - requires explicit worker IDs via routing hints
-    /// Panics for KV mode which has its own selection via find_best_match.
+    /// Panics if called on Direct, KV, or LeastLoaded mode - those have their own selection mechanisms.
     pub fn select_next_worker(&self) -> Option<u64> {
         let instance_ids = self.client.instance_ids_avail();
         let count = instance_ids.len();
@@ -282,7 +341,7 @@ where
 
     /// Peek the next worker according to the routing mode without incrementing the counter.
     /// Useful for checking if a worker is suitable before committing to it.
-    /// Returns None for Direct mode - requires explicit worker IDs via routing hints.
+    /// Panics if called on Direct, KV, or LeastLoaded mode - those have their own selection mechanisms.
     pub fn peek_next_worker(&self) -> Option<u64> {
         let instance_ids = self.client.instance_ids_avail();
         let count = instance_ids.len();
@@ -463,6 +522,48 @@ where
                     "Direct routing should not call generate on PushRouter directly; use DirectRoutingRouter wrapper"
                 );
             }
+            RouterMode::LeastLoaded => self.least_loaded(request).await,
         }
     }
 }
+
+/// A stream wrapper that decrements the per-instance connection counter when
+/// the stream completes or is dropped. Used by least-loaded routing.
+struct ConnectionCountedStream<U: Data> {
+    inner: ManyOut<U>,
+    state: Arc<LeastLoadedState>,
+    instance_id: u64,
+}
+
+impl<U: Data> Drop for ConnectionCountedStream<U> {
+    fn drop(&mut self) {
+        self.state.decrement(self.instance_id);
+    }
+}
+
+impl<U: Data> std::fmt::Debug for ConnectionCountedStream<U> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionCountedStream")
+            .field("instance_id", &self.instance_id)
+            .finish()
+    }
+}
+
+impl<U: Data> Stream for ConnectionCountedStream<U> {
+    type Item = U;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
+    }
+}
+
+impl<U: Data> AsyncEngineContextProvider for ConnectionCountedStream<U> {
+    fn context(&self) -> Arc<dyn AsyncEngineContext> {
+        self.inner.context()
+    }
+}
+
+impl<U: Data> crate::engine::AsyncEngineStream<U> for ConnectionCountedStream<U> {}
