@@ -27,6 +27,8 @@ use uuid::Uuid;
 use dynamo_async_openai::types::ChatCompletionMessageContent;
 
 use super::ResponseParams;
+use super::parse_tool_call_text;
+use super::strip_tool_call_text;
 use crate::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
 
 /// State machine that converts a chat completion stream into Responses API events.
@@ -40,9 +42,12 @@ pub struct ResponseStreamConverter {
     message_item_id: String,
     message_started: bool,
     message_output_index: u32,
+    raw_text: String,
     accumulated_text: String,
     // Function call tracking
     function_call_items: Vec<FunctionCallState>,
+    fallback_tool_calls_emitted: usize,
+    structured_tool_calls_seen: bool,
     // Output index counter
     next_output_index: u32,
     // Usage stats from the backend's final chunk
@@ -77,8 +82,11 @@ impl ResponseStreamConverter {
             message_item_id: format!("msg_{}", Uuid::new_v4().simple()),
             message_started: false,
             message_output_index: 0,
+            raw_text: String::new(),
             accumulated_text: String::new(),
             function_call_items: Vec::new(),
+            fallback_tool_calls_emitted: 0,
+            structured_tool_calls_seen: false,
             next_output_index: 0,
             usage: None,
         }
@@ -88,6 +96,212 @@ impl ResponseStreamConverter {
         let seq = self.sequence_number;
         self.sequence_number += 1;
         seq
+    }
+
+    fn append_raw_text(&mut self, content: &str) {
+        if content.is_empty() || content == self.raw_text {
+            return;
+        }
+
+        if content.starts_with(&self.raw_text) {
+            self.raw_text = content.to_string();
+        } else {
+            self.raw_text.push_str(content);
+        }
+    }
+
+    fn ensure_message_started(&mut self, events: &mut Vec<Result<Event, anyhow::Error>>) {
+        if self.message_started {
+            return;
+        }
+
+        self.message_started = true;
+        self.message_output_index = self.next_output_index;
+        let output_index = self.message_output_index;
+        self.next_output_index += 1;
+
+        let item_added =
+            ResponseStreamEvent::ResponseOutputItemAdded(ResponseOutputItemAddedEvent {
+                sequence_number: self.next_seq(),
+                output_index,
+                item: OutputItem::Message(OutputMessage {
+                    id: Some(self.message_item_id.clone()),
+                    content: vec![],
+                    role: AssistantRole::Assistant,
+                    status: Some(OutputStatus::InProgress),
+                }),
+            });
+        events.push(make_sse_event(&item_added));
+
+        let part_added =
+            ResponseStreamEvent::ResponseContentPartAdded(ResponseContentPartAddedEvent {
+                sequence_number: self.next_seq(),
+                item_id: self.message_item_id.clone(),
+                output_index,
+                content_index: 0,
+                part: OutputContent::OutputText(OutputTextContent {
+                    text: String::new(),
+                    annotations: vec![],
+                    logprobs: Some(vec![]),
+                }),
+            });
+        events.push(make_sse_event(&part_added));
+    }
+
+    fn emit_visible_text_delta(
+        &mut self,
+        events: &mut Vec<Result<Event, anyhow::Error>>,
+        visible_text: &str,
+    ) {
+        if visible_text == self.accumulated_text {
+            return;
+        }
+
+        // Normally visible_text extends accumulated_text, but retroactive stripping
+        // (e.g. a dangling </think> completing across chunks) can invalidate the
+        // prefix assumption. Fall back to longest common prefix so we don't
+        // permanently lose all subsequent text.
+        let delta = if let Some(suffix) = visible_text.strip_prefix(&self.accumulated_text) {
+            suffix
+        } else {
+            let common_byte_len: usize = self
+                .accumulated_text
+                .chars()
+                .zip(visible_text.chars())
+                .take_while(|(a, b)| a == b)
+                .map(|(c, _)| c.len_utf8())
+                .sum();
+            &visible_text[common_byte_len..]
+        };
+
+        if delta.is_empty() {
+            self.accumulated_text = visible_text.to_string();
+            return;
+        }
+
+        self.ensure_message_started(events);
+        self.accumulated_text = visible_text.to_string();
+
+        let text_delta = ResponseStreamEvent::ResponseOutputTextDelta(ResponseTextDeltaEvent {
+            sequence_number: self.next_seq(),
+            item_id: self.message_item_id.clone(),
+            output_index: self.message_output_index,
+            content_index: 0,
+            delta: delta.to_string(),
+            logprobs: Some(vec![]),
+        });
+        events.push(make_sse_event(&text_delta));
+    }
+
+    fn emit_fallback_tool_call(
+        &mut self,
+        events: &mut Vec<Result<Event, anyhow::Error>>,
+        name: String,
+        arguments: String,
+    ) {
+        let item_id = format!("fc_{}", Uuid::new_v4().simple());
+        let call_id = format!("call_{}", Uuid::new_v4().simple());
+        let output_index = self.next_output_index;
+        self.next_output_index += 1;
+
+        self.function_call_items.push(FunctionCallState {
+            item_id: item_id.clone(),
+            call_id: call_id.clone(),
+            name: name.clone(),
+            accumulated_args: arguments.clone(),
+            output_index,
+            started: true,
+            done: true,
+        });
+
+        let item_added =
+            ResponseStreamEvent::ResponseOutputItemAdded(ResponseOutputItemAddedEvent {
+                sequence_number: self.next_seq(),
+                output_index,
+                item: OutputItem::FunctionCall(FunctionToolCall {
+                    id: Some(item_id.clone()),
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    arguments: String::new(),
+                    status: Some(OutputStatus::InProgress),
+                }),
+            });
+        events.push(make_sse_event(&item_added));
+
+        let args_done = ResponseStreamEvent::ResponseFunctionCallArgumentsDone(
+            ResponseFunctionCallArgumentsDoneEvent {
+                sequence_number: self.next_seq(),
+                item_id: item_id.clone(),
+                output_index,
+                arguments: arguments.clone(),
+                name: Some(name.clone()),
+            },
+        );
+        events.push(make_sse_event(&args_done));
+
+        let item_done = ResponseStreamEvent::ResponseOutputItemDone(ResponseOutputItemDoneEvent {
+            sequence_number: self.next_seq(),
+            output_index,
+            item: OutputItem::FunctionCall(FunctionToolCall {
+                id: Some(item_id),
+                call_id,
+                name,
+                arguments,
+                status: Some(OutputStatus::Completed),
+            }),
+        });
+        events.push(make_sse_event(&item_done));
+    }
+
+    fn finish_message_if_started(&mut self, events: &mut Vec<Result<Event, anyhow::Error>>) {
+        if !self.message_started {
+            return;
+        }
+
+        let text_done = ResponseStreamEvent::ResponseOutputTextDone(ResponseTextDoneEvent {
+            sequence_number: self.next_seq(),
+            item_id: self.message_item_id.clone(),
+            output_index: self.message_output_index,
+            content_index: 0,
+            text: self.accumulated_text.clone(),
+            logprobs: Some(vec![]),
+        });
+        events.push(make_sse_event(&text_done));
+
+        let part_done =
+            ResponseStreamEvent::ResponseContentPartDone(ResponseContentPartDoneEvent {
+                sequence_number: self.next_seq(),
+                item_id: self.message_item_id.clone(),
+                output_index: self.message_output_index,
+                content_index: 0,
+                part: OutputContent::OutputText(OutputTextContent {
+                    text: self.accumulated_text.clone(),
+                    annotations: vec![],
+                    logprobs: Some(vec![]),
+                }),
+            });
+        events.push(make_sse_event(&part_done));
+
+        let item_done = ResponseStreamEvent::ResponseOutputItemDone(ResponseOutputItemDoneEvent {
+            sequence_number: self.next_seq(),
+            output_index: self.message_output_index,
+            item: OutputItem::Message(OutputMessage {
+                id: Some(self.message_item_id.clone()),
+                content: vec![OutputMessageContent::OutputText(OutputTextContent {
+                    text: self.accumulated_text.clone(),
+                    annotations: vec![],
+                    logprobs: Some(vec![]),
+                })],
+                role: AssistantRole::Assistant,
+                status: Some(OutputStatus::Completed),
+            }),
+        });
+        events.push(make_sse_event(&item_done));
+
+        self.message_started = false;
+        self.message_item_id = format!("msg_{}", Uuid::new_v4().simple());
+        self.message_output_index = 0;
+        self.accumulated_text.clear();
     }
 
     fn make_response(&self, status: Status, output: Vec<OutputItem>) -> Response {
@@ -220,61 +434,51 @@ impl ResponseStreamConverter {
             if let Some(content) = content_text
                 && !content.is_empty()
             {
-                // Emit output_item.added + content_part.added on first text
-                if !self.message_started {
-                    self.message_started = true;
-                    self.message_output_index = self.next_output_index;
-                    let output_index = self.message_output_index;
-                    self.next_output_index += 1;
+                self.append_raw_text(content);
 
-                    let item_added = ResponseStreamEvent::ResponseOutputItemAdded(
-                        ResponseOutputItemAddedEvent {
-                            sequence_number: self.next_seq(),
-                            output_index,
-                            item: OutputItem::Message(OutputMessage {
-                                id: Some(self.message_item_id.clone()),
-                                content: vec![],
-                                role: AssistantRole::Assistant,
-                                status: Some(OutputStatus::InProgress),
-                            }),
-                        },
-                    );
-                    events.push(make_sse_event(&item_added));
-
-                    let part_added = ResponseStreamEvent::ResponseContentPartAdded(
-                        ResponseContentPartAddedEvent {
-                            sequence_number: self.next_seq(),
-                            item_id: self.message_item_id.clone(),
-                            output_index,
-                            content_index: 0,
-                            part: OutputContent::OutputText(OutputTextContent {
-                                text: String::new(),
-                                annotations: vec![],
-                                logprobs: Some(vec![]),
-                            }),
-                        },
-                    );
-                    events.push(make_sse_event(&part_added));
+                // Fallback for models that emit tool calls as raw <tool_call> text instead of
+                // structured delta.tool_calls chunks.
+                if !self.structured_tool_calls_seen
+                    && delta
+                        .tool_calls
+                        .as_ref()
+                        .is_none_or(|tool_calls| tool_calls.is_empty())
+                {
+                    let parsed_calls = parse_tool_call_text(&self.raw_text);
+                    for (name, arguments) in parsed_calls
+                        .iter()
+                        .skip(self.fallback_tool_calls_emitted)
+                        .cloned()
+                    {
+                        self.emit_fallback_tool_call(&mut events, name, arguments);
+                    }
+                    self.fallback_tool_calls_emitted = parsed_calls.len();
                 }
 
-                // Emit text delta
-                self.accumulated_text.push_str(content);
-                let text_delta =
-                    ResponseStreamEvent::ResponseOutputTextDelta(ResponseTextDeltaEvent {
-                        sequence_number: self.next_seq(),
-                        item_id: self.message_item_id.clone(),
-                        output_index: self.message_output_index,
-                        content_index: 0,
-                        delta: content.to_string(),
-                        logprobs: Some(vec![]),
-                    });
-                events.push(make_sse_event(&text_delta));
+                let visible_text = strip_tool_call_text(&self.raw_text).into_owned();
+                self.emit_visible_text_delta(&mut events, &visible_text);
             }
 
             // Handle tool call deltas
             if let Some(tool_calls) = &delta.tool_calls {
+                if !tool_calls.is_empty() {
+                    self.structured_tool_calls_seen = true;
+                    self.fallback_tool_calls_emitted = self
+                        .fallback_tool_calls_emitted
+                        .max(parse_tool_call_text(&self.raw_text).len());
+                    self.finish_message_if_started(&mut events);
+                }
                 for tc in tool_calls {
                     let tc_index = tc.index as usize;
+
+                    if tc_index < self.fallback_tool_calls_emitted
+                        && self
+                            .function_call_items
+                            .get(tc_index)
+                            .is_some_and(|fc| fc.started && fc.done)
+                    {
+                        continue;
+                    }
 
                     // Start a new function call if we haven't seen this index
                     while self.function_call_items.len() <= tc_index {
@@ -401,48 +605,16 @@ impl ResponseStreamConverter {
     pub fn emit_end_events(&mut self) -> Vec<Result<Event, anyhow::Error>> {
         let mut events = Vec::new();
 
+        // Capture message state before finishing (finish clears the fields)
+        let pending_message = if self.message_started {
+            Some((self.message_item_id.clone(), self.accumulated_text.clone()))
+        } else {
+            None
+        };
+
         // Close text message if it was started
         if self.message_started {
-            let text_done = ResponseStreamEvent::ResponseOutputTextDone(ResponseTextDoneEvent {
-                sequence_number: self.next_seq(),
-                item_id: self.message_item_id.clone(),
-                output_index: self.message_output_index,
-                content_index: 0,
-                text: self.accumulated_text.clone(),
-                logprobs: Some(vec![]),
-            });
-            events.push(make_sse_event(&text_done));
-
-            let part_done =
-                ResponseStreamEvent::ResponseContentPartDone(ResponseContentPartDoneEvent {
-                    sequence_number: self.next_seq(),
-                    item_id: self.message_item_id.clone(),
-                    output_index: self.message_output_index,
-                    content_index: 0,
-                    part: OutputContent::OutputText(OutputTextContent {
-                        text: self.accumulated_text.clone(),
-                        annotations: vec![],
-                        logprobs: Some(vec![]),
-                    }),
-                });
-            events.push(make_sse_event(&part_done));
-
-            let item_done =
-                ResponseStreamEvent::ResponseOutputItemDone(ResponseOutputItemDoneEvent {
-                    sequence_number: self.next_seq(),
-                    output_index: self.message_output_index,
-                    item: OutputItem::Message(OutputMessage {
-                        id: Some(self.message_item_id.clone()),
-                        content: vec![OutputMessageContent::OutputText(OutputTextContent {
-                            text: self.accumulated_text.clone(),
-                            annotations: vec![],
-                            logprobs: Some(vec![]),
-                        })],
-                        role: AssistantRole::Assistant,
-                        status: Some(OutputStatus::Completed),
-                    }),
-                });
-            events.push(make_sse_event(&item_done));
+            self.finish_message_if_started(&mut events);
         }
 
         // Close any function call items not already done inline
@@ -487,13 +659,13 @@ impl ResponseStreamConverter {
             events.push(make_sse_event(&item_done));
         }
 
-        // Build the final output vector from accumulated state
+        // Build the final output vector from captured state
         let mut output = Vec::new();
-        if self.message_started {
+        if let Some((msg_id, text)) = pending_message {
             output.push(OutputItem::Message(OutputMessage {
-                id: Some(self.message_item_id.clone()),
+                id: Some(msg_id),
                 content: vec![OutputMessageContent::OutputText(OutputTextContent {
-                    text: self.accumulated_text.clone(),
+                    text,
                     annotations: vec![],
                     logprobs: Some(vec![]),
                 })],
@@ -654,10 +826,7 @@ fn get_event_type(event: &ResponseStreamEvent) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dynamo_async_openai::types::{
-        ChatChoiceStream, ChatCompletionMessageContent, ChatCompletionMessageToolCallChunk,
-        ChatCompletionStreamResponseDelta, ChatCompletionToolType, FunctionCallStream,
-    };
+    use serde_json::json;
 
     fn default_params() -> ResponseParams {
         ResponseParams {
@@ -683,67 +852,65 @@ mod tests {
         name: Option<&str>,
         args: Option<&str>,
     ) -> NvCreateChatCompletionStreamResponse {
-        #[allow(deprecated)]
-        NvCreateChatCompletionStreamResponse {
-            id: "chat-1".into(),
-            choices: vec![ChatChoiceStream {
-                index: 0,
-                delta: ChatCompletionStreamResponseDelta {
-                    content: None,
-                    function_call: None,
-                    tool_calls: Some(vec![ChatCompletionMessageToolCallChunk {
-                        index: tc_index,
-                        id: id.map(String::from),
-                        r#type: Some(ChatCompletionToolType::Function),
-                        function: Some(FunctionCallStream {
-                            name: name.map(String::from),
-                            arguments: args.map(String::from),
-                        }),
-                    }]),
-                    role: None,
-                    refusal: None,
-                    reasoning_content: None,
+        serde_json::from_value(json!({
+            "id": "chat-1",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "content": null,
+                    "tool_calls": [{
+                        "index": tc_index,
+                        "id": id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": args,
+                        }
+                    }],
+                    "role": null,
+                    "refusal": null,
+                    "reasoning_content": null
                 },
-                finish_reason: None,
-                stop_reason: None,
-                logprobs: None,
+                "finish_reason": null,
+                "stop_reason": null,
+                "logprobs": null
             }],
-            created: 0,
-            model: "test".into(),
-            service_tier: None,
-            system_fingerprint: None,
-            object: "chat.completion.chunk".into(),
-            usage: None,
-            nvext: None,
-        }
+            "created": 0,
+            "model": "test",
+            "service_tier": null,
+            "system_fingerprint": null,
+            "object": "chat.completion.chunk",
+            "usage": null,
+            "nvext": null
+        }))
+        .expect("tool call test fixture should deserialize")
     }
 
     fn text_chunk(text: &str) -> NvCreateChatCompletionStreamResponse {
-        #[allow(deprecated)]
-        NvCreateChatCompletionStreamResponse {
-            id: "chat-1".into(),
-            choices: vec![ChatChoiceStream {
-                index: 0,
-                delta: ChatCompletionStreamResponseDelta {
-                    content: Some(ChatCompletionMessageContent::Text(text.into())),
-                    function_call: None,
-                    tool_calls: None,
-                    role: None,
-                    refusal: None,
-                    reasoning_content: None,
+        serde_json::from_value(json!({
+            "id": "chat-1",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "content": text,
+                    "tool_calls": null,
+                    "role": null,
+                    "refusal": null,
+                    "reasoning_content": null
                 },
-                finish_reason: None,
-                stop_reason: None,
-                logprobs: None,
+                "finish_reason": null,
+                "stop_reason": null,
+                "logprobs": null
             }],
-            created: 0,
-            model: "test".into(),
-            service_tier: None,
-            system_fingerprint: None,
-            object: "chat.completion.chunk".into(),
-            usage: None,
-            nvext: None,
-        }
+            "created": 0,
+            "model": "test",
+            "service_tier": null,
+            "system_fingerprint": null,
+            "object": "chat.completion.chunk",
+            "usage": null,
+            "nvext": null
+        }))
+        .expect("text test fixture should deserialize")
     }
 
     /// Extract the SSE event type from a Result<Event, _>.
@@ -906,6 +1073,185 @@ mod tests {
         assert!(
             tool_types.contains(&"response.output_item.done".to_string()),
             "output_item.done inline after text: {tool_types:?}"
+        );
+    }
+
+    #[test]
+    fn test_text_only_response_completed_includes_output() {
+        let mut conv = ResponseStreamConverter::new("test-model".into(), default_params());
+        let _ = conv.emit_start_events();
+        let _ = conv.process_chunk(&text_chunk("Hello world"));
+        let end_events = conv.emit_end_events();
+        let end_types = event_types(&end_events);
+
+        assert!(
+            end_types.contains(&"response.completed".to_string()),
+            "should contain response.completed: {end_types:?}"
+        );
+
+        // Verify the response.completed event includes the text in output
+        for event in &end_events {
+            let serialized = format!("{:?}", event.as_ref().unwrap());
+            if serialized.contains("response.completed") {
+                assert!(
+                    serialized.contains("Hello world"),
+                    "response.completed output should contain the accumulated text"
+                );
+                return;
+            }
+        }
+        panic!("response.completed event not found in end events");
+    }
+
+    #[test]
+    fn test_dangling_think_close_does_not_leak_hidden_prefix() {
+        let mut conv = ResponseStreamConverter::new("test-model".into(), default_params());
+        let _ = conv.emit_start_events();
+
+        let events = conv.process_chunk(&text_chunk("private reasoning</think>Visible answer."));
+        let types = event_types(&events);
+        assert!(
+            types.contains(&"response.output_text.delta".to_string()),
+            "visible text delta should still be emitted: {types:?}"
+        );
+        assert_eq!(conv.accumulated_text, "Visible answer.");
+    }
+
+    #[test]
+    fn test_multi_chunk_dangling_think_close_does_not_drop_subsequent_text() {
+        let mut conv = ResponseStreamConverter::new("test-model".into(), default_params());
+        let _ = conv.emit_start_events();
+
+        // Chunk 1: thinking text arrives without tags — appears visible initially
+        let events1 = conv.process_chunk(&text_chunk("private reasoning"));
+        let types1 = event_types(&events1);
+        assert!(
+            types1.contains(&"response.output_text.delta".to_string()),
+            "chunk 1 should emit visible delta: {types1:?}"
+        );
+
+        // Chunk 2: </think> completes — retroactively hides chunk 1's text
+        let events2 = conv.process_chunk(&text_chunk("</think>Visible answer."));
+        let types2 = event_types(&events2);
+        assert!(
+            types2.contains(&"response.output_text.delta".to_string()),
+            "chunk 2 must still emit visible text after </think>: {types2:?}"
+        );
+        assert_eq!(conv.accumulated_text, "Visible answer.");
+
+        // Chunk 3: subsequent text must not be permanently dropped
+        let events3 = conv.process_chunk(&text_chunk(" More text."));
+        let types3 = event_types(&events3);
+        assert!(
+            types3.contains(&"response.output_text.delta".to_string()),
+            "chunk 3 must not be dropped: {types3:?}"
+        );
+        assert_eq!(conv.accumulated_text, "Visible answer. More text.");
+    }
+
+    #[test]
+    fn test_structured_tool_call_does_not_duplicate_raw_tool_call_text_same_chunk() {
+        let mut conv = ResponseStreamConverter::new("test-model".into(), default_params());
+        let _ = conv.emit_start_events();
+
+        let events = conv.process_chunk(
+            &serde_json::from_value(json!({
+                "id": "test",
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "content": "<tool_call>{\"name\":\"spawn_agent\",\"arguments\":{\"task\":\"ls\"}}</tool_call>",
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {
+                                "name": "spawn_agent",
+                                "arguments": "{\"task\":\"ls\"}"
+                            }
+                        }],
+                        "role": null,
+                        "refusal": null,
+                        "reasoning_content": null
+                    },
+                    "finish_reason": null,
+                    "stop_reason": null,
+                    "logprobs": null
+                }],
+                "created": 0,
+                "model": "test",
+                "service_tier": null,
+                "system_fingerprint": null,
+                "object": "chat.completion.chunk",
+                "usage": null,
+                "nvext": null
+            }))
+            .expect("combined content/tool-calls fixture should deserialize"),
+        );
+
+        let types = event_types(&events);
+        assert_eq!(
+            types
+                .iter()
+                .filter(|t| *t == "response.output_item.added")
+                .count(),
+            1,
+            "should emit exactly one function-call item: {types:?}"
+        );
+        assert_eq!(
+            types
+                .iter()
+                .filter(|t| *t == "response.function_call_arguments.done")
+                .count(),
+            1,
+            "should emit exactly one function-call args done: {types:?}"
+        );
+        assert_eq!(
+            types
+                .iter()
+                .filter(|t| *t == "response.output_item.done")
+                .count(),
+            1,
+            "should emit exactly one function-call item done: {types:?}"
+        );
+    }
+
+    #[test]
+    fn test_structured_tool_call_does_not_duplicate_prior_fallback_tool_call() {
+        let mut conv = ResponseStreamConverter::new("test-model".into(), default_params());
+        let _ = conv.emit_start_events();
+
+        let fallback_events = conv.process_chunk(&text_chunk(
+            "<tool_call>{\"name\":\"spawn_agent\",\"arguments\":{\"task\":\"ls\"}}</tool_call>",
+        ));
+        let fallback_types = event_types(&fallback_events);
+        assert_eq!(
+            fallback_types
+                .iter()
+                .filter(|t| *t == "response.output_item.done")
+                .count(),
+            1,
+            "fallback path should emit one completed function call: {fallback_types:?}"
+        );
+
+        let structured_events = conv.process_chunk(&tool_call_chunk(
+            0,
+            Some("call-1"),
+            Some("spawn_agent"),
+            Some("{\"task\":\"ls\"}"),
+        ));
+        let structured_types = event_types(&structured_events);
+        assert!(
+            !structured_types.contains(&"response.output_item.added".to_string()),
+            "structured duplicate should be ignored after fallback: {structured_types:?}"
+        );
+        assert!(
+            !structured_types.contains(&"response.function_call_arguments.done".to_string()),
+            "structured duplicate args should be ignored after fallback: {structured_types:?}"
+        );
+        assert!(
+            !structured_types.contains(&"response.output_item.done".to_string()),
+            "structured duplicate completion should be ignored after fallback: {structured_types:?}"
         );
     }
 }
