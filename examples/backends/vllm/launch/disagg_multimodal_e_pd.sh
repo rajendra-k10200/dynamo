@@ -93,6 +93,12 @@ fi
 
 # Start encode worker
 echo "Starting encode worker on GPU $DYN_ENCODE_WORKER_GPU (GPU mem: $DYN_ENCODE_GPU_MEM)..."
+DYN_SYSTEM_PORT_ENCODE=${DYN_SYSTEM_PORT1:-8081}
+DYN_SYSTEM_PORT_PD=${DYN_SYSTEM_PORT2:-8082}
+
+echo "System ports: encode=${DYN_SYSTEM_PORT_ENCODE}, pd=${DYN_SYSTEM_PORT_PD}"
+
+DYN_SYSTEM_PORT=$DYN_SYSTEM_PORT_ENCODE \
 CUDA_VISIBLE_DEVICES=$DYN_ENCODE_WORKER_GPU \
 python -m dynamo.vllm \
   --multimodal-encode-worker \
@@ -103,6 +109,7 @@ python -m dynamo.vllm \
 
 # Start PD worker (aggregated prefill+decode, routes to encoder for embeddings)
 echo "Starting PD worker on GPU $DYN_PD_WORKER_GPU (GPU mem: $DYN_PD_GPU_MEM)..."
+DYN_SYSTEM_PORT=$DYN_SYSTEM_PORT_PD \
 CUDA_VISIBLE_DEVICES=$DYN_PD_WORKER_GPU \
 python -m dynamo.vllm \
   --route-to-encoder \
