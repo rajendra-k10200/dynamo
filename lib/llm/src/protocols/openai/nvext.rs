@@ -173,6 +173,7 @@ pub struct NvExt {
     /// the prefix on the selected worker with the given TTL.
     #[builder(default, setter(strip_option))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
     pub cache_control: Option<CacheControl>,
 
     /// Optional request timestamp in milliseconds for trace replay / virtual-time simulation.
@@ -214,7 +215,7 @@ pub struct AgentHints {
     pub latency_sensitivity: Option<f64>,
 }
 
-// Re-export CacheControl types from dynamo-async-openai where they are canonically defined
+// Re-export CacheControl types from dynamo-protocols where they are canonically defined
 // alongside the Anthropic protocol types they originate from.
 pub use dynamo_protocols::types::anthropic::{CacheControl, CacheControlType};
 
