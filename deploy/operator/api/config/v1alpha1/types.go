@@ -21,13 +21,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// Checkpoint storage type constants
-const (
-	CheckpointStorageTypePVC = "pvc"
-	CheckpointStorageTypeS3  = "s3"
-	CheckpointStorageTypeOCI = "oci"
-)
-
 // +kubebuilder:object:root=true
 
 // OperatorConfiguration is the Schema for the operator configuration.
@@ -245,47 +238,6 @@ type CheckpointConfiguration struct {
 	// ReadyForCheckpointFilePath signals model readiness for checkpoint jobs
 	// +kubebuilder:default="/tmp/ready-for-checkpoint"
 	ReadyForCheckpointFilePath string `json:"readyForCheckpointFilePath"`
-	// Storage holds storage backend configuration
-	Storage CheckpointStorageConfiguration `json:"storage"`
-}
-
-// CheckpointStorageConfiguration holds storage backend configuration for checkpoints.
-type CheckpointStorageConfiguration struct {
-	// Type is the storage backend type: pvc, s3, or oci
-	// +kubebuilder:default="pvc"
-	Type string `json:"type"`
-	// PVC configuration (used when Type=pvc)
-	PVC CheckpointPVCConfig `json:"pvc"`
-	// S3 configuration (used when Type=s3)
-	S3 CheckpointS3Config `json:"s3"`
-	// OCI configuration (used when Type=oci)
-	OCI CheckpointOCIConfig `json:"oci"`
-}
-
-// CheckpointPVCConfig holds PVC storage configuration.
-type CheckpointPVCConfig struct {
-	// PVCName is the name of the PVC
-	// +kubebuilder:default="snapshot-pvc"
-	PVCName string `json:"pvcName"`
-	// BasePath is the base directory within the PVC
-	// +kubebuilder:default="/checkpoints"
-	BasePath string `json:"basePath"`
-}
-
-// CheckpointS3Config holds S3 storage configuration.
-type CheckpointS3Config struct {
-	// URI is the S3 URI (s3://[endpoint/]bucket/prefix)
-	URI string `json:"uri"`
-	// CredentialsSecretRef is the name of the credentials secret
-	CredentialsSecretRef string `json:"credentialsSecretRef"`
-}
-
-// CheckpointOCIConfig holds OCI registry storage configuration.
-type CheckpointOCIConfig struct {
-	// URI is the OCI URI (oci://registry/repository)
-	URI string `json:"uri"`
-	// CredentialsSecretRef is the name of the docker config secret
-	CredentialsSecretRef string `json:"credentialsSecretRef"`
 }
 
 // DiscoveryConfiguration holds discovery backend settings.
