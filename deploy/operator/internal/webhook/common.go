@@ -21,6 +21,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -121,52 +122,48 @@ func (v *LeaseAwareValidator) shouldSkipValidation(obj runtime.Object) bool {
 	return false
 }
 
-// DGDReplicasModifierSuffixes defines suffixes for service accounts that are authorized
-// to modify DGD replicas when scaling adapter is enabled.
-// Service accounts matching any of these suffixes are allowed regardless of namespace.
-var DGDReplicasModifierSuffixes = []string{
-	// Dynamo operator controller manager (handles DGDSA reconciliation)
-	// Example: "dynamo-platform-dynamo-operator-controller-manager"
-	"-dynamo-operator-controller-manager",
+// operatorPrincipal holds the full Kubernetes username
+// (system:serviceaccount:<namespace>:<name>) of the operator's own service account.
+// Set at startup from the Downward API. This replaces the previous suffix-based
+// matching which was fragile when the Helm fullname helper collapsed the
+// release/chart name (#7656).
+var operatorPrincipal string
 
-	// Planner service account (manages DGD replicas for autoscaling)
-	// Example: "planner-serviceaccount"
-	"planner-serviceaccount",
+// SetOperatorPrincipal configures the operator's own SA principal.
+// This should be called from main.go before starting the webhook server.
+func SetOperatorPrincipal(principal string) {
+	operatorPrincipal = principal
 }
 
 // CanModifyDGDReplicas checks if the request comes from a service account authorized
 // to modify DGD replicas when scaling adapter is enabled.
-// Service accounts are identified by username format: system:serviceaccount:<namespace>:<name>
 //
-// Authorized service accounts (by suffix):
-// - *-dynamo-operator-controller-manager (for DGDSA reconciliation)
-// - *planner-serviceaccount (for Planner autoscaling)
+// Authorization is checked in two ways:
+//  1. Exact match against the operator's own principal, auto-detected at startup
+//     via the Kubernetes Downward API (POD_NAMESPACE + POD_SERVICE_ACCOUNT).
+//  2. Name-only match for the planner SA, which the operator creates in every DGD
+//     namespace with a well-known constant name. Because the namespace is only known
+//     at runtime, it cannot be enumerated statically.
 func CanModifyDGDReplicas(userInfo authenticationv1.UserInfo) bool {
 	username := userInfo.Username
 
-	// Service accounts have username format: system:serviceaccount:<namespace>:<name>
 	if !strings.HasPrefix(username, "system:serviceaccount:") {
 		return false
 	}
 
-	// Parse: system:serviceaccount:<namespace>:<name>
-	parts := strings.Split(username, ":")
-	if len(parts) != 4 {
-		return false
+	if operatorPrincipal != "" && username == operatorPrincipal {
+		webhookCommonLog.V(1).Info("allowing DGD replicas modification",
+			"username", username,
+			"matchType", "operatorPrincipal")
+		return true
 	}
 
-	namespace := parts[2]
-	saName := parts[3]
-
-	// Check against authorized suffixes
-	for _, suffix := range DGDReplicasModifierSuffixes {
-		if strings.HasSuffix(saName, suffix) {
-			webhookCommonLog.V(1).Info("allowing DGD replicas modification",
-				"serviceAccount", saName,
-				"namespace", namespace,
-				"matchedSuffix", suffix)
-			return true
-		}
+	parts := strings.Split(username, ":")
+	if len(parts) == 4 && parts[3] == consts.PlannerServiceAccountName {
+		webhookCommonLog.V(1).Info("allowing DGD replicas modification",
+			"username", username,
+			"matchType", "plannerSA")
+		return true
 	}
 
 	return false
