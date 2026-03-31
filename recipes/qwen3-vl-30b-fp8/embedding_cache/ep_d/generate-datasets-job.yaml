@@ -1,0 +1,102 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ep-d-generate-datasets
+spec:
+  backoffLimit: 1
+  completions: 1
+  parallelism: 1
+  template:
+    metadata:
+      labels:
+        app: generate-datasets
+    spec:
+      restartPolicy: Never
+      tolerations:
+        - key: "dedicated"
+          value: "user-workload"
+          effect: "NoSchedule"
+        - key: "dedicated"
+          value: "user-workload"
+          effect: "NoExecute"
+      imagePullSecrets:
+        - name: nvcrimagepullsecret
+      securityContext:
+        runAsUser: 0
+        runAsGroup: 0
+        fsGroup: 0
+      containers:
+        - name: generate-datasets
+          image: nvcr.io/nvstaging/ai-dynamo/vllm-runtime:1.0.0rc8-arm64
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/bash
+            - -lc
+            - |
+              set -euo pipefail
+
+              GENERATOR_MAIN="/workspace/benchmarks/multimodal/jsonl/main.py"
+              OUTPUT_DIR="/perf-cache-tmp/datasets"
+
+              if [[ ! -f "${GENERATOR_MAIN}" ]]; then
+                echo "Generator not found at ${GENERATOR_MAIN}"
+                exit 1
+              fi
+
+              mkdir -p "${OUTPUT_DIR}"
+
+              # 1 image/request: pools 200, 500, 800
+              # 2 images/request: pools 400, 1000, 1600
+              declare -A POOL_SIZES_1=([200]=1 [500]=1 [800]=1)
+              declare -A POOL_SIZES_2=([400]=2 [1000]=2 [1600]=2)
+
+              for POOL in "${!POOL_SIZES_1[@]}"; do
+                IMAGES_PER_REQ="${POOL_SIZES_1[${POOL}]}"
+                for IMAGE_MODE in base64 http; do
+                  OUTPUT_FILE="${OUTPUT_DIR}/1000req_${IMAGES_PER_REQ}img_${POOL}pool_400word_${IMAGE_MODE}.jsonl"
+                  if [[ -f "${OUTPUT_FILE}" ]]; then
+                    echo "Skipping ${OUTPUT_FILE} (already exists)"
+                    continue
+                  fi
+                  echo "Generating ${OUTPUT_FILE} (images-per-request=${IMAGES_PER_REQ}, pool=${POOL}, mode=${IMAGE_MODE})"
+                  python3 "${GENERATOR_MAIN}" \
+                    -n 1000 \
+                    --images-per-request "${IMAGES_PER_REQ}" \
+                    --images-pool "${POOL}" \
+                    --user-text-tokens 400 \
+                    --image-mode "${IMAGE_MODE}" \
+                    --image-dir /perf-cache-tmp/images \
+                    -o "${OUTPUT_FILE}"
+                done
+              done
+
+              for POOL in "${!POOL_SIZES_2[@]}"; do
+                IMAGES_PER_REQ="${POOL_SIZES_2[${POOL}]}"
+                for IMAGE_MODE in base64 http; do
+                  OUTPUT_FILE="${OUTPUT_DIR}/1000req_${IMAGES_PER_REQ}img_${POOL}pool_400word_${IMAGE_MODE}.jsonl"
+                  if [[ -f "${OUTPUT_FILE}" ]]; then
+                    echo "Skipping ${OUTPUT_FILE} (already exists)"
+                    continue
+                  fi
+                  echo "Generating ${OUTPUT_FILE} (images-per-request=${IMAGES_PER_REQ}, pool=${POOL}, mode=${IMAGE_MODE})"
+                  python3 "${GENERATOR_MAIN}" \
+                    -n 1000 \
+                    --images-per-request "${IMAGES_PER_REQ}" \
+                    --images-pool "${POOL}" \
+                    --user-text-tokens 400 \
+                    --image-mode "${IMAGE_MODE}" \
+                    --image-dir /perf-cache-tmp/images \
+                    -o "${OUTPUT_FILE}"
+                done
+              done
+
+              echo "Dataset generation complete in ${OUTPUT_DIR}"
+          volumeMounts:
+            - name: perf-cache-tmp
+              mountPath: /perf-cache-tmp
+      volumes:
+        - name: perf-cache-tmp
+          persistentVolumeClaim:
+            claimName: perf-cache-tmp
